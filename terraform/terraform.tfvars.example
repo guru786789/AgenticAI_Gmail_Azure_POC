@@ -1,0 +1,27 @@
+# LOCAL runs only. Copy to terraform.tfvars and fill in; Git ignores that file.
+# It holds the personal settings that CI reads from GitHub instead. All other
+# settings are in poc.auto.tfvars, which wins if a setting is in both files.
+
+# Who may request validations. An empty map denies everyone.
+authorized_requesters = {
+  "requester@example.com" = {
+    allowed_groups = ["SG-Finance-Readers", "SG-HR-Readers"]
+  }
+  "admin@example.com" = {
+    allowed_groups = ["*"]
+  }
+}
+
+# Receives failure and denial alerts. Empty creates no alerts.
+alert_email = ""
+
+# Your own object ID lets you run scripts/test-pipeline.ps1:
+#   az ad signed-in-user show --query id -o tsv
+operator_object_ids = []
+
+# Other settings you can override (see variables.tf for all of them):
+# openai_location          = "swedencentral"
+# openai_deployment_name   = "nlp-intent"
+# storage_replication_type = "ZRS"
+# allowed_ip_ranges        = ["203.0.113.10"]
+# result_retention_days    = 30

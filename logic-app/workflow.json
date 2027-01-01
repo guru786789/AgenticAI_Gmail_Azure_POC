@@ -1,0 +1,311 @@
+{
+  "$schema": "https://schema.management.azure.com/providers/Microsoft.Logic/schemas/2016-06-01/workflowdefinition.json#",
+  "contentVersion": "1.0.0.0",
+  "parameters": {
+    "$connections": {
+      "type": "Object",
+      "defaultValue": {}
+    },
+    "queueMessagesUrl": {
+      "type": "String"
+    },
+    "resultsTableUrl": {
+      "type": "String"
+    },
+    "subjectFilter": {
+      "type": "String"
+    }
+  },
+  "triggers": {
+    "When_a_new_email_arrives": {
+      "type": "ApiConnection",
+      "description": "Polls Gmail every 3 minutes for unprocessed mail with the agreed subject text. The Gmail message ID becomes the run's tracking ID.",
+      "recurrence": {
+        "frequency": "Minute",
+        "interval": 3
+      },
+      "correlation": {
+        "clientTrackingId": "@{triggerBody()?['Id']}"
+      },
+      "inputs": {
+        "host": {
+          "connection": {
+            "name": "@parameters('$connections')['gmail']['connectionId']"
+          }
+        },
+        "method": "get",
+        "path": "/Mail/OnNewEmail",
+        "queries": {
+          "label": "INBOX",
+          "subject": "@parameters('subjectFilter')",
+          "importance": "All",
+          "starred": "All",
+          "fetchOnlyWithAttachments": false,
+          "includeAttachments": false
+        }
+      },
+      "runtimeConfiguration": {
+        "concurrency": {
+          "runs": 5
+        },
+        "secureData": {
+          "properties": [
+            "inputs",
+            "outputs"
+          ]
+        }
+      }
+    }
+  },
+  "actions": {
+    "Extract_sender": {
+      "type": "Compose",
+      "inputs": "@coalesce(triggerBody()?['From'], '')",
+      "runAfter": {},
+      "runtimeConfiguration": {
+        "secureData": {
+          "properties": [
+            "inputs"
+          ]
+        }
+      }
+    },
+    "Extract_subject": {
+      "type": "Compose",
+      "inputs": "@substring(coalesce(triggerBody()?['Subject'], ''), 0, min(500, length(coalesce(triggerBody()?['Subject'], ''))))",
+      "runAfter": {
+        "Extract_sender": [
+          "Succeeded"
+        ]
+      },
+      "runtimeConfiguration": {
+        "secureData": {
+          "properties": [
+            "inputs"
+          ]
+        }
+      }
+    },
+    "Extract_email_body": {
+      "type": "Compose",
+      "description": "Keeps the first 12,000 characters, so that the encoded message stays under the 64 KB queue limit.",
+      "inputs": "@substring(coalesce(triggerBody()?['Body'], ''), 0, min(12000, length(coalesce(triggerBody()?['Body'], ''))))",
+      "runAfter": {
+        "Extract_subject": [
+          "Succeeded"
+        ]
+      },
+      "runtimeConfiguration": {
+        "secureData": {
+          "properties": [
+            "inputs"
+          ]
+        }
+      }
+    },
+    "Compose_JSON": {
+      "type": "Compose",
+      "inputs": {
+        "message_id": "@{triggerBody()?['Id']}",
+        "sender": "@{outputs('Extract_sender')}",
+        "subject": "@{outputs('Extract_subject')}",
+        "body": "@{outputs('Extract_email_body')}",
+        "received_time": "@{coalesce(triggerBody()?['DateTimeReceived'], utcNow())}"
+      },
+      "runAfter": {
+        "Extract_email_body": [
+          "Succeeded"
+        ]
+      },
+      "runtimeConfiguration": {
+        "secureData": {
+          "properties": [
+            "inputs"
+          ]
+        }
+      }
+    },
+    "Send_to_gmail_nlp_requests": {
+      "type": "Http",
+      "description": "Azure Queue Storage Put Message, signed with the Logic App's managed identity. Base64 matches messageEncoding in host.json. Unprocessed messages expire after one day.",
+      "inputs": {
+        "method": "POST",
+        "uri": "@parameters('queueMessagesUrl')",
+        "queries": {
+          "messagettl": "86400"
+        },
+        "headers": {
+          "Content-Type": "application/xml",
+          "x-ms-date": "@{utcNow('r')}",
+          "x-ms-version": "2024-05-04"
+        },
+        "body": "<QueueMessage><MessageText>@{base64(string(outputs('Compose_JSON')))}</MessageText></QueueMessage>",
+        "authentication": {
+          "type": "ManagedServiceIdentity",
+          "audience": "https://storage.azure.com/"
+        },
+        "retryPolicy": {
+          "type": "exponential",
+          "count": 4,
+          "interval": "PT10S"
+        }
+      },
+      "runAfter": {
+        "Compose_JSON": [
+          "Succeeded"
+        ]
+      },
+      "runtimeConfiguration": {
+        "secureData": {
+          "properties": [
+            "inputs",
+            "outputs"
+          ]
+        }
+      }
+    },
+    "Wait_for_validation_report": {
+      "type": "Until",
+      "expression": "@greater(length(coalesce(body('Read_validation_report')?['value'], json('[]'))), 0)",
+      "limit": {
+        "count": 40,
+        "timeout": "PT20M"
+      },
+      "actions": {
+        "Delay": {
+          "type": "Wait",
+          "inputs": {
+            "interval": {
+              "count": 20,
+              "unit": "Second"
+            }
+          },
+          "runAfter": {}
+        },
+        "Read_validation_report": {
+          "type": "Http",
+          "description": "A query, not a point read: it returns an empty list, not a 404 error, while the report is not ready.",
+          "inputs": {
+            "method": "GET",
+            "uri": "@parameters('resultsTableUrl')",
+            "queries": {
+              "$filter": "PartitionKey eq 'report' and RowKey eq '@{triggerBody()?['Id']}'",
+              "$select": "RowKey,notify,recipient,report_html"
+            },
+            "headers": {
+              "Accept": "application/json;odata=nometadata",
+              "x-ms-date": "@{utcNow('r')}",
+              "x-ms-version": "2024-05-04"
+            },
+            "authentication": {
+              "type": "ManagedServiceIdentity",
+              "audience": "https://storage.azure.com/"
+            }
+          },
+          "runAfter": {
+            "Delay": [
+              "Succeeded"
+            ]
+          },
+          "runtimeConfiguration": {
+            "secureData": {
+              "properties": [
+                "inputs",
+                "outputs"
+              ]
+            }
+          }
+        }
+      },
+      "runAfter": {
+        "Send_to_gmail_nlp_requests": [
+          "Succeeded"
+        ]
+      }
+    },
+    "Was_a_report_produced": {
+      "type": "If",
+      "expression": {
+        "and": [
+          {
+            "greater": [
+              "@length(coalesce(body('Read_validation_report')?['value'], json('[]')))",
+              0
+            ]
+          }
+        ]
+      },
+      "actions": {
+        "May_the_sender_be_notified": {
+          "type": "If",
+          "description": "The Function App sets notify to true only for allow-listed requesters, so strangers never receive an answer.",
+          "expression": {
+            "and": [
+              {
+                "equals": [
+                  "@first(body('Read_validation_report')?['value'])?['notify']",
+                  true
+                ]
+              }
+            ]
+          },
+          "actions": {
+            "Send_report_by_Gmail": {
+              "type": "ApiConnection",
+              "inputs": {
+                "host": {
+                  "connection": {
+                    "name": "@parameters('$connections')['gmail']['connectionId']"
+                  }
+                },
+                "method": "post",
+                "path": "/v2/Mail",
+                "body": {
+                  "To": "@{first(body('Read_validation_report')?['value'])?['recipient']}",
+                  "Subject": "Entra ID validation report",
+                  "Body": "@{first(body('Read_validation_report')?['value'])?['report_html']}"
+                }
+              },
+              "runAfter": {},
+              "runtimeConfiguration": {
+                "secureData": {
+                  "properties": [
+                    "inputs",
+                    "outputs"
+                  ]
+                }
+              }
+            }
+          },
+          "else": {
+            "actions": {}
+          },
+          "runAfter": {}
+        }
+      },
+      "else": {
+        "actions": {
+          "Fail_without_report": {
+            "type": "Terminate",
+            "inputs": {
+              "runStatus": "Failed",
+              "runError": {
+                "code": "ReportTimeout",
+                "message": "No validation report was produced in time. Search Application Insights for this run's client tracking ID."
+              }
+            },
+            "runAfter": {}
+          }
+        }
+      },
+      "runAfter": {
+        "Wait_for_validation_report": [
+          "Succeeded",
+          "Failed",
+          "TimedOut"
+        ]
+      }
+    }
+  },
+  "outputs": {}
+}
