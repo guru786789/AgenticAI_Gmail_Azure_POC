@@ -1,0 +1,105 @@
+name: Terraform plan
+
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - "terraform/**"
+      - "logic-app/**"
+      - ".github/workflows/terraform-*.yml"
+  workflow_dispatch:
+
+permissions:
+  id-token: write
+  contents: read
+
+concurrency:
+  group: terraform-plan-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  TERRAFORM_VERSION: "1.17.3"
+  TF_IN_AUTOMATION: "true"
+  TF_INPUT: "false"
+  # Terraform signs in with the same OIDC trust as azure/login.
+  ARM_USE_OIDC: "true"
+  ARM_CLIENT_ID: ${{ vars.AZURE_PLAN_CLIENT_ID }} # read-only identity
+  ARM_TENANT_ID: ${{ vars.AZURE_TENANT_ID }}
+  ARM_SUBSCRIPTION_ID: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+  TF_VAR_authorized_requesters: ${{ secrets.AUTHORIZED_REQUESTERS || '{}' }}
+  TF_VAR_operator_object_ids: ${{ vars.OPERATOR_OBJECT_IDS || '[]' }}
+  TF_VAR_alert_email: ${{ vars.ALERT_EMAIL }}
+
+jobs:
+  plan:
+    name: Plan
+    # Pull requests from forks get no OIDC token, so skip them.
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    defaults:
+      run:
+        shell: bash
+        working-directory: terraform
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Azure login (OIDC)
+        uses: azure/login@v2
+        with:
+          client-id: ${{ vars.AZURE_PLAN_CLIENT_ID }}
+          tenant-id: ${{ vars.AZURE_TENANT_ID }}
+          subscription-id: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+
+      - name: Install Terraform
+        uses: hashicorp/setup-terraform@dfe3c3f87815947d99a8997f908cb6525fc44e9e # v4.0.1
+        with:
+          terraform_version: ${{ env.TERRAFORM_VERSION }}
+          terraform_wrapper: false
+
+      - name: Terraform init
+        env:
+          STATE_RG: ${{ vars.TF_STATE_RESOURCE_GROUP }}
+          STATE_ACCOUNT: ${{ vars.TF_STATE_STORAGE_ACCOUNT }}
+          STATE_CONTAINER: ${{ vars.TF_STATE_CONTAINER }}
+          STATE_KEY: ${{ vars.TF_STATE_KEY }}
+        run: |
+          terraform init -lockfile=readonly \
+            -backend-config="resource_group_name=${STATE_RG}" \
+            -backend-config="storage_account_name=${STATE_ACCOUNT}" \
+            -backend-config="container_name=${STATE_CONTAINER}" \
+            -backend-config="key=${STATE_KEY}"
+
+      - name: Terraform fmt
+        run: terraform fmt -check -recursive -diff
+
+      - name: Terraform validate
+        run: terraform validate -no-color
+
+      - name: Terraform test (mocked providers)
+        run: terraform test -no-color
+
+      # No lock: this identity can read the state but not write to it.
+      - name: Terraform plan
+        run: terraform plan -lock=false -no-color -out=tfplan
+
+      # The plan goes only to the job summary. It is not stored as an artifact,
+      # because plan files contain sensitive values in clear text.
+      - name: Publish plan summary
+        if: always()
+        run: |
+          {
+            echo "## Terraform plan"
+            if [[ -f tfplan ]]; then
+              terraform show -no-color tfplan > plan.txt
+              echo '```text'
+              head -c 900000 plan.txt
+              echo
+              echo '```'
+            else
+              echo "No plan was produced. Open the failed step above."
+            fi
+          } >> "${GITHUB_STEP_SUMMARY}"
