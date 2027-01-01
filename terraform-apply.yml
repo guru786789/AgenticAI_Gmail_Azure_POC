@@ -1,0 +1,106 @@
+name: Terraform apply
+
+on:
+  workflow_dispatch:
+    inputs:
+      confirm:
+        description: Type "apply" to deploy the infrastructure
+        required: true
+        type: string
+  # Optional: runs after a merge only when the repository variable
+  # AUTO_APPLY_ON_MAIN is "true".
+  push:
+    branches: [main]
+    paths:
+      - "terraform/**"
+      - "logic-app/**"
+
+permissions:
+  id-token: write
+  contents: read
+
+# One apply at a time. A running apply is never cancelled.
+concurrency:
+  group: terraform-apply
+  cancel-in-progress: false
+
+env:
+  TERRAFORM_VERSION: "1.17.3"
+  TF_IN_AUTOMATION: "true"
+  TF_INPUT: "false"
+  ARM_USE_OIDC: "true"
+  ARM_CLIENT_ID: ${{ vars.AZURE_CLIENT_ID }} # deployment identity
+  ARM_TENANT_ID: ${{ vars.AZURE_TENANT_ID }}
+  ARM_SUBSCRIPTION_ID: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+  TF_VAR_authorized_requesters: ${{ secrets.AUTHORIZED_REQUESTERS || '{}' }}
+  TF_VAR_operator_object_ids: ${{ vars.OPERATOR_OBJECT_IDS || '[]' }}
+  TF_VAR_alert_email: ${{ vars.ALERT_EMAIL }}
+
+jobs:
+  apply:
+    name: Apply
+    # Only code on main can be applied, never a pull request branch.
+    if: >-
+      github.ref == 'refs/heads/main' &&
+      ((github.event_name == 'workflow_dispatch' && inputs.confirm == 'apply') ||
+       (github.event_name == 'push' && vars.AUTO_APPLY_ON_MAIN == 'true'))
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    # Approval happens here. The deployment identity trusts only this environment.
+    environment: poc
+    defaults:
+      run:
+        shell: bash
+        working-directory: terraform
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Azure login (OIDC)
+        uses: azure/login@v2
+        with:
+          client-id: ${{ vars.AZURE_CLIENT_ID }}
+          tenant-id: ${{ vars.AZURE_TENANT_ID }}
+          subscription-id: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+
+      - name: Install Terraform
+        uses: hashicorp/setup-terraform@dfe3c3f87815947d99a8997f908cb6525fc44e9e # v4.0.1
+        with:
+          terraform_version: ${{ env.TERRAFORM_VERSION }}
+          terraform_wrapper: false
+
+      - name: Terraform init
+        env:
+          STATE_RG: ${{ vars.TF_STATE_RESOURCE_GROUP }}
+          STATE_ACCOUNT: ${{ vars.TF_STATE_STORAGE_ACCOUNT }}
+          STATE_CONTAINER: ${{ vars.TF_STATE_CONTAINER }}
+          STATE_KEY: ${{ vars.TF_STATE_KEY }}
+        run: |
+          terraform init -lockfile=readonly \
+            -backend-config="resource_group_name=${STATE_RG}" \
+            -backend-config="storage_account_name=${STATE_ACCOUNT}" \
+            -backend-config="container_name=${STATE_CONTAINER}" \
+            -backend-config="key=${STATE_KEY}"
+
+      - name: Terraform validate
+        run: terraform validate -no-color
+
+      - name: Terraform plan
+        run: terraform plan -lock-timeout=5m -no-color -out=tfplan
+
+      # Applies exactly the plan from the step before.
+      - name: Terraform apply
+        run: terraform apply -lock-timeout=5m -no-color tfplan
+
+      # No output in outputs.tf is a secret. Values that Terraform marks as
+      # sensitive would still print as "<sensitive>".
+      - name: Show outputs
+        run: |
+          {
+            echo "## Deployed infrastructure"
+            echo '```text'
+            terraform output -no-color
+            echo '```'
+          } | tee -a "${GITHUB_STEP_SUMMARY}"
